@@ -115,23 +115,48 @@ in [`benchmarks/results/stm32h735_validation.md`](benchmarks/results/stm32h735_v
 
 ## Quick Start
 
-Inside `ghcr.io/sfwa/qa-toolchain` (or any host with `arm-none-eabi-gcc`,
-`qemu-system-arm`, a host C compiler, and Python 3.10+):
+### Install from PyPI (self-contained `mcu-bench run`)
+
+```sh
+pip install sfwa-mcu-bench
+mcu-bench setup          # downloads minimal headless qemu-system-arm + prebuilt TCG plugin
+```
+
+`mcu-bench run` is **100% self-contained** after `mcu-bench setup` — no
+`arm-none-eabi-*` binutils, system QEMU, or host C compiler are required
+(symbol lookup uses a built-in pure-Python ELF32 parser, disassembly uses
+`capstone`, and the managed runtime ships a prebuilt TCG plugin):
+
+```sh
+# Check active QEMU, prebuilt plugin, disassembler, and toolchain status
+mcu-bench setup --status
+
+# Run a prebuilt bare-metal Cortex-M ELF and export Markdown + JSON
+mcu-bench run --profile cortex-m7-dp --mhz 480 --md bench.md --json bench.json path/to/bench.elf
+```
+
+For air-gapped environments, pass a downloaded runtime archive directly:
+
+```sh
+mcu-bench setup --from-archive sfwa-mcu-bench-qemu-v0.2.0-linux-x86_64.tar.gz --sha256 <hex>
+```
+
+### Compiling C/C++ Benchmarks (`mcu-bench bench`)
+
+Compiling C/C++ sources directly requires `arm-none-eabi-gcc` on `PATH` (or
+inside `ghcr.io/sfwa/qa-toolchain`):
+
+```sh
+# Compile and run the example benchmark on Cortex-M4F and Cortex-M7-DP
+mcu-bench bench --profile cortex-m4f examples/dot_product.c
+mcu-bench bench --profile cortex-m7-dp examples/dot_product.c
+```
+
+Running from a source checkout or inside Docker without local cross-compilers:
 
 ```sh
 pip install --no-build-isolation --no-deps -e .
 
-# Compile and run the example benchmark on Cortex-M4F and Cortex-M7-DP
-mcu-bench bench --profile cortex-m4f examples/dot_product.c
-mcu-bench bench --profile cortex-m7-dp examples/dot_product.c
-
-# Run a prebuilt bare-metal ELF and export Markdown + JSON
-mcu-bench run --profile cortex-m7-dp --mhz 480 --md bench.md --json bench.json path/to/bench.elf
-```
-
-Running inside Docker from a host without local cross-compilers:
-
-```sh
 docker run --rm --entrypoint sh -v "$PWD":/bench -w /bench ghcr.io/sfwa/qa-toolchain:latest \
   -c 'PYTHONPATH=/bench/python python3 -m mcu_bench.cli bench --profile cortex-m7-dp examples/dot_product.c'
 ```

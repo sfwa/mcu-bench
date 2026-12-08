@@ -9,5 +9,7 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 dist/
+dist-runtime/
 .pytest_cache/
 .cache/
+.DS_Store

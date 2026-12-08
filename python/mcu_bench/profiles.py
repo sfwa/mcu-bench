@@ -7,8 +7,21 @@ from pathlib import Path
 
 
 def repo_root() -> Path:
-    """Return the root directory of the mcu-bench checkout/installation."""
+    """Return the root directory of a git/source checkout."""
     return Path(__file__).resolve().parent.parent.parent
+
+
+def data_root() -> Path:
+    """Return the directory containing include/, target/, plugin/, and cmake/ assets.
+
+    In a built wheel installed into site-packages, assets live under
+    `mcu_bench/_data/`. In an editable install or source checkout, assets live
+    at the repository root.
+    """
+    pkg_data = Path(__file__).resolve().parent / "_data"
+    if (pkg_data / "target").is_dir():
+        return pkg_data
+    return repo_root()
 
 
 @dataclass(frozen=True)
@@ -24,7 +37,7 @@ class TargetProfile:
 
     @property
     def linker_script(self) -> Path:
-        return repo_root() / self.linker_script_rel
+        return data_root() / self.linker_script_rel
 
 
 PROFILES: dict[str, TargetProfile] = {

@@ -43,8 +43,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
+
+from .elf import extract_thumb_code_ranges
 
 TBL_MAGIC = 0x4D435542
 TBL_VERSION = 2
@@ -74,7 +77,7 @@ INSN_LINE_RE = re.compile(
     r"^\s*([0-9a-fA-F]+):\s+((?:[0-9a-fA-F]{4,8}\s+)+)([a-zA-Z][a-zA-Z0-9._]*)\s*(.*)$"
 )
 LABEL_LINE_RE = re.compile(r"^[0-9a-fA-F]+\s+<[^>]+>:$")
-HEX_TARGET_RE = re.compile(r"^\s*([0-9a-fA-F]+)\b")
+HEX_TARGET_RE = re.compile(r"^\s*(?:#?0x)?([0-9a-fA-F]+)\b")
 D_REG_RE = re.compile(r"\bd([0-9]+)\b")
 S_REG_RE = re.compile(r"\bs([0-9]+)\b")
 CORE_REG_RE = re.compile(r"\b(r1[0-5]|r[0-9]|sp|lr|pc|ip|fp|sl|sb)\b")
@@ -204,7 +207,7 @@ def _parse_mnemonic(mn: str) -> tuple[str, str, bool, bool]:
         cand = op[:-2]
         # Avoid stripping 'lt'/'gt'/'ls'/'hi' from non-predicated roots like 'mult' or 'ldrs'
         if cand in (
-            "add", "sub", "adc", "sbc", "rsb", "and", "orr", "orn", "eor", "bic",
+            "add", "sub", "adc", "sbc", "rsb", "neg", "and", "orr", "orn", "eor", "bic",
             "mov", "movw", "movt", "mvn", "lsl", "lsr", "asr", "ror", "mul", "mla",
             "mls", "smull", "umull", "smlal", "umlal", "sdiv", "udiv", "cmp", "cmn",
             "tst", "teq", "ldr", "ldrb", "ldrh", "ldrsb", "ldrsh", "ldrd", "str",
@@ -1210,12 +1213,91 @@ def _split_basic_blocks(
     return blocks
 
 
+def _record_branch_target(ins: DisasmInsn, targets: set[int]) -> None:
+    tgt = _direct_branch_target(ins)
+    if tgt is not None:
+        targets.add(tgt)
+
+
+def disassemble_elf_capstone(elf_path: str | Path) -> tuple[list[DisasmInsn], set[int]]:
+    """Disassemble Thumb-2 / FPv5 instructions from an ARM ELF32 file via Capstone."""
+    import capstone  # type: ignore[import-not-found]
+
+    ranges, label_targets = extract_thumb_code_ranges(elf_path)
+    cs = capstone.Cs(capstone.CS_ARCH_ARM, capstone.CS_MODE_THUMB | capstone.CS_MODE_MCLASS)
+
+    insns: list[DisasmInsn] = []
+    targets: set[int] = set(label_targets)
+
+    for base_addr, chunk in ranges:
+        off = 0
+        chunk_len = len(chunk)
+        while off < chunk_len:
+            for ins in cs.disasm(chunk[off:], base_addr + off):
+                di = DisasmInsn(
+                    addr=ins.address,
+                    size=ins.size,
+                    mnemonic=ins.mnemonic,
+                    operands=ins.op_str,
+                )
+                insns.append(di)
+                _record_branch_target(di, targets)
+                off = (ins.address - base_addr) + ins.size
+            if off < chunk_len:
+                # Skip undecodable literal-pool halfword (e.g. stripped ELF) and continue.
+                off += 2
+
+    return insns, targets
+
+
+def has_capstone() -> bool:
+    """Return True if the `capstone` Python disassembler is importable."""
+    try:
+        import capstone  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def disassemble_elf(
+    elf_path: str | Path,
+    *,
+    objdump: str | None = None,
+) -> tuple[list[DisasmInsn], set[int], str]:
+    """Disassemble an ARM ELF binary using Capstone (preferred) or objdump.
+
+    Resolution order when `objdump` is None:
+      1. `capstone` Python package (self-contained, zero external tools)
+      2. `arm-none-eabi-objdump` or `llvm-objdump` on PATH
+    """
+    if objdump is not None:
+        dis = subprocess.check_output([objdump, "-d", str(elf_path)], text=True)
+        insns, targets = parse_objdump_disassembly(dis)
+        return insns, targets, objdump
+
+    if has_capstone():
+        insns, targets = disassemble_elf_capstone(elf_path)
+        return insns, targets, "capstone"
+
+    for cand in ("arm-none-eabi-objdump", "llvm-objdump"):
+        if shutil.which(cand):
+            dis = subprocess.check_output([cand, "-d", str(elf_path)], text=True)
+            insns, targets = parse_objdump_disassembly(dis)
+            return insns, targets, cand
+
+    raise RuntimeError(
+        "No ARM disassembler found: install the 'capstone' package "
+        "(included with 'pip install sfwa-mcu-bench') or ensure "
+        "'arm-none-eabi-objdump' is on PATH (or pass --objdump)."
+    )
+
+
 def build_insn_table(
     elf_path: str | Path,
     out_path: str | Path,
     *,
     model: str = "cortex-m4f",
-    objdump: str = "arm-none-eabi-objdump",
+    objdump: str | None = None,
 ) -> dict[str, int | str]:
     """Disassemble `elf_path` and write a binary instruction-cycle table to `out_path`."""
     model_key = model.lower()
@@ -1223,8 +1305,7 @@ def build_insn_table(
         raise ValueError(f"Unknown cycle model {model!r} (valid: cortex-m4f, cortex-m7)")
     cpu_id = MODEL_IDS[model_key]
 
-    dis = subprocess.check_output([objdump, "-d", str(elf_path)], text=True)
-    insns, targets = parse_objdump_disassembly(dis)
+    insns, targets, backend = disassemble_elf(elf_path, objdump=objdump)
     if not insns:
         raise RuntimeError(f"No executable instructions found in {elf_path}")
 
@@ -1341,6 +1422,7 @@ def build_insn_table(
 
     return {
         "model": "cortex-m7" if cpu_id == CPU_MODEL_M7 else "cortex-m4f",
+        "disassembler": backend,
         "instructions": len(entries),
         "base_addr": min_addr,
         "max_addr": max_addr,

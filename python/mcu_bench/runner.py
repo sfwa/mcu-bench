@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass
 import csv
 import io
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -13,8 +14,10 @@ import subprocess
 import sys
 import tempfile
 
-from .models import build_insn_table
-from .profiles import TargetProfile, get_profile, repo_root
+from .elf import resolve_elf_symbol
+from .models import build_insn_table, has_capstone
+from .profiles import TargetProfile, data_root, get_profile
+from .runtime import find_managed_plugin, find_managed_qemu, resolve_qemu
 
 LABEL_RE = re.compile(
     r"\[MCU_BENCH_LABEL\]\s+region=(\d+)\s+iters=(\d+)\s+name=(.+)$"
@@ -172,17 +175,24 @@ class BenchmarkResult:
         return buf.getvalue()
 
 
-def default_host_cc() -> str:
+def default_host_cc() -> str | None:
     for cand in ("cc", "gcc", "clang"):
-        if shutil.which(cand):
-            return cand
-    return "gcc"
+        found = shutil.which(cand)
+        if found:
+            return found
+    return None
 
 
-def detect_qemu_plugin_version(qemu: str = "qemu-system-arm") -> int:
+def detect_qemu_plugin_version(qemu: str | None = None) -> int:
     """Return the TCG plugin API version required by `qemu` (2 for QEMU >= 9, else 1)."""
+    qemu_bin = qemu
+    if qemu_bin is None:
+        try:
+            qemu_bin = resolve_qemu()
+        except RuntimeError:
+            return 1
     try:
-        out = subprocess.check_output([qemu, "--version"], text=True, stderr=subprocess.STDOUT)
+        out = subprocess.check_output([qemu_bin, "--version"], text=True, stderr=subprocess.STDOUT)
     except (OSError, subprocess.SubprocessError):
         return 1
     m = re.search(r"version\s+(\d+)\.", out)
@@ -195,14 +205,20 @@ def build_plugin(
     out_path: str | Path | None = None,
     *,
     cc: str | None = None,
-    qemu: str = "qemu-system-arm",
+    qemu: str | None = None,
     plugin_api_version: int | None = None,
     force: bool = False,
 ) -> Path:
     """Compile plugin/mcu_bench_cycles.c into a host shared library."""
     compiler = cc or default_host_cc()
+    if not compiler:
+        raise RuntimeError(
+            "No host C compiler (cc/gcc/clang) found to compile the QEMU TCG plugin. "
+            "Run 'mcu-bench setup' to install a prebuilt plugin alongside minimal QEMU, "
+            "or install a host C compiler / pass --plugin."
+        )
     api_ver = plugin_api_version if plugin_api_version is not None else detect_qemu_plugin_version(qemu)
-    src_dir = repo_root() / "plugin"
+    src_dir = data_root() / "plugin"
     src = src_dir / "mcu_bench_cycles.c"
     hdr = src_dir / "qemu_plugin_abi.h"
     if out_path is None:
@@ -232,8 +248,44 @@ def build_plugin(
     return out
 
 
-def resolve_symbol(elf_path: str | Path, symbol: str, nm: str = "arm-none-eabi-nm") -> int | None:
-    """Look up a symbol address in an ARM ELF binary via `nm`."""
+def resolve_plugin(
+    plugin_path: str | Path | None = None,
+    *,
+    qemu_path: str,
+    cc: str | None = None,
+) -> Path:
+    """Resolve the TCG plugin shared library for `qemu_path`.
+
+    Priority:
+      1. Explicit `--plugin` argument or `MCU_BENCH_PLUGIN` env var
+      2. Prebuilt plugin bundled with a managed QEMU runtime (when source hash matches)
+      3. Locally compiled plugin built from packaged C sources
+      4. Fallback to bundled prebuilt plugin if no host C compiler is installed
+    """
+    if plugin_path:
+        return Path(plugin_path)
+    env_plugin = os.environ.get("MCU_BENCH_PLUGIN")
+    if env_plugin:
+        return Path(env_plugin)
+
+    managed = find_managed_plugin(qemu_path, require_source_match=True)
+    if managed is not None:
+        return managed
+
+    if cc or default_host_cc():
+        return build_plugin(cc=cc, qemu=qemu_path)
+
+    managed_any = find_managed_plugin(qemu_path, require_source_match=False)
+    if managed_any is not None:
+        return managed_any
+
+    return build_plugin(cc=cc, qemu=qemu_path)
+
+
+def resolve_symbol(elf_path: str | Path, symbol: str, nm: str | None = None) -> int | None:
+    """Look up a symbol address in an ARM ELF binary (pure-Python ELF32 or external `nm`)."""
+    if nm is None:
+        return resolve_elf_symbol(elf_path, symbol)
     out = subprocess.check_output([nm, str(elf_path)], text=True)
     for line in out.splitlines():
         parts = line.split()
@@ -320,16 +372,17 @@ def run_elf(
     start_symbol: str = "mcu_bench_region_start",
     stop_symbol: str = "mcu_bench_region_stop",
     whole_program: bool = False,
-    qemu: str = "qemu-system-arm",
-    objdump: str = "arm-none-eabi-objdump",
-    nm: str = "arm-none-eabi-nm",
+    qemu: str | None = None,
+    objdump: str | None = None,
+    nm: str | None = None,
     cc: str | None = None,
     timeout: float = 120.0,
 ) -> BenchmarkResult:
     """Build cycle table for `elf_path`, execute on QEMU with TCG plugin, and parse results."""
     profile = get_profile(profile_name)
     clock_mhz = mhz if mhz is not None else profile.default_mhz
-    plugin = Path(plugin_path) if plugin_path else build_plugin(cc=cc, qemu=qemu)
+    qemu_bin = resolve_qemu(qemu)
+    plugin = resolve_plugin(plugin_path, qemu_path=qemu_bin, cc=cc)
 
     with tempfile.TemporaryDirectory(prefix="mcu_bench_") as tmpdir:
         tmp = Path(tmpdir)
@@ -357,7 +410,7 @@ def run_elf(
             plugin_args.append(f"stop=0x{stop_pc:x}")
 
         cmd = [
-            qemu,
+            qemu_bin,
             "-M", profile.qemu_machine,
             "-cpu", profile.qemu_cpu,
             "-nographic",
@@ -410,7 +463,7 @@ def compile_and_run(
 ) -> BenchmarkResult:
     """Compile C/C++ sources with startup_cortex_m.c and run on QEMU."""
     profile = get_profile(profile_name)
-    root = repo_root()
+    root = data_root()
     startup_c = root / "target" / "startup_cortex_m.c"
     inc_root = root / "include"
 
@@ -507,7 +560,31 @@ def write_reports(
 
 
 def check_toolchain() -> dict[str, str | None]:
+    managed_qemu = find_managed_qemu()
+    try:
+        effective_qemu: str | None = resolve_qemu()
+    except RuntimeError:
+        effective_qemu = None
+    prebuilt_plugin = (
+        find_managed_plugin(effective_qemu, require_source_match=False)
+        if effective_qemu
+        else None
+    )
+    disasm: str | None
+    if has_capstone():
+        disasm = "capstone (built-in)"
+    else:
+        disasm = shutil.which("arm-none-eabi-objdump") or shutil.which("llvm-objdump")
+
     return {
-        tool: shutil.which(tool)
-        for tool in ("arm-none-eabi-gcc", "arm-none-eabi-objdump", "arm-none-eabi-nm", "qemu-system-arm", "cc")
+        "data_root": str(data_root()),
+        "managed_qemu": str(managed_qemu) if managed_qemu else None,
+        "qemu-system-arm": effective_qemu,
+        "prebuilt_plugin": str(prebuilt_plugin) if prebuilt_plugin else None,
+        "elf_reader": "builtin (pure-python ELF32)",
+        "disassembler": disasm,
+        "arm-none-eabi-gcc": shutil.which("arm-none-eabi-gcc"),
+        "arm-none-eabi-objdump": shutil.which("arm-none-eabi-objdump"),
+        "arm-none-eabi-nm": shutil.which("arm-none-eabi-nm"),
+        "cc": default_host_cc(),
     }

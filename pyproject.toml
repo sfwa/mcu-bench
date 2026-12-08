@@ -4,14 +4,53 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sfwa-mcu-bench"
-version = "0.1.0"
-description = "Bare-metal QEMU Cortex-M4F and Cortex-M7 benchmarking harness with custom TCG instruction and cycle-weight counting plugin"
+dynamic = ["version"]
+description = "Bare-metal QEMU Cortex-M4F and Cortex-M7 cycle-counting benchmark harness with custom TCG plugin and analytical [Min..Max] cycle bounds"
 readme = "README.md"
-license = {text = "MIT"}
+license = {file = "LICENSE"}
+authors = [
+    {name = "SFWA"},
+]
 requires-python = ">=3.10"
+dependencies = [
+    "capstone>=5.0",
+]
+keywords = [
+    "arm",
+    "cortex-m",
+    "cortex-m4",
+    "cortex-m7",
+    "embedded",
+    "benchmark",
+    "qemu",
+    "tcg",
+    "cycle-counting",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Embedded Systems",
+    "Topic :: System :: Benchmark",
+]
+
+[project.urls]
+Homepage = "https://github.com/sfwa/mcu-bench"
+Repository = "https://github.com/sfwa/mcu-bench"
+Issues = "https://github.com/sfwa/mcu-bench/issues"
 
 [project.scripts]
 mcu-bench = "mcu_bench.cli:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "mcu_bench._version.__version__"}
 
 [tool.setuptools.packages.find]
 where = ["python"]
