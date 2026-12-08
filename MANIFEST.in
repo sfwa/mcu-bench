@@ -1,0 +1,7 @@
+include LICENSE README.md pyproject.toml setup.py
+recursive-include include *.h
+recursive-include target *.c *.ld
+recursive-include plugin *.c *.h Makefile CMakeLists.txt
+recursive-include cmake *.cmake
+recursive-include examples *.c CMakeLists.txt
+recursive-include tests *.py *.c

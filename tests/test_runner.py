@@ -36,6 +36,9 @@ class TestQemuEndToEnd(unittest.TestCase):
                 [r.name for r in res.regions],
                 ["int32_dot_64", "f32_dot_64", "f64_dot_64", "f32_sqrt_chain_16"],
             )
+            for r in res.regions:
+                self.assertLessEqual(r.cycles_min, r.cycles)
+                self.assertGreaterEqual(r.cycles_max, r.cycles)
 
         by_name_m4 = {r.name: r for r in res_m4.regions}
         by_name_m7dp = {r.name: r for r in res_m7dp.regions}
@@ -103,6 +106,30 @@ class TestQemuEndToEnd(unittest.TestCase):
             res_whole = run_elf(elf_m4, profile_name="cortex-m4f", whole_program=True)
             self.assertEqual(len(res_whole.regions), 1)
             self.assertGreater(res_whole.regions[0].insns, m4["indep_alu_16"].insns)
+
+    def test_accuracy_validation_suite_m7_dp(self) -> None:
+        src = ROOT / "benchmarks" / "accuracy_suite.c"
+        res = compile_and_run([src], profile_name="cortex-m7-dp", mhz=550.0, rdimon=False)
+        self.assertEqual(res.exit_code, 0)
+        self.assertEqual(len(res.regions), 30)
+        by_name = {r.name: r for r in res.regions}
+        # Verify Estrin parallel polynomial beats serial Horner on M7-DP
+        self.assertLess(
+            by_name["fp32_poly_estrin"].cycles_per_iter,
+            by_name["fp32_poly_horner"].cycles_per_iter,
+        )
+        # Verify hardware FP64 and div/sqrt instructions are exercised
+        self.assertGreater(by_name["fp64_dot_64"].fp64_insns, 0)
+        self.assertGreater(by_name["fp32_vec3_norm"].divsqrt_insns, 0)
+        self.assertGreater(by_name["fp64_vec3_norm"].divsqrt_insns, 0)
+        # Verify cycle min/max uncertainty invariants and wide bounds on variable-latency sdiv/udiv
+        for r in res.regions:
+            self.assertLessEqual(r.cycles_min, r.cycles)
+            self.assertGreaterEqual(r.cycles_max, r.cycles)
+        self.assertLess(by_name["int_div_s32"].cycles_min, by_name["int_div_s32"].cycles)
+        self.assertGreater(by_name["int_div_s32"].cycles_max, by_name["int_div_s32"].cycles)
+        # Verify all 30 workloads emit checksum lines
+        self.assertEqual(res.raw_output.count("[MCU_BENCH_CHECKSUM]"), 30)
 
 
 if __name__ == "__main__":

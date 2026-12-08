@@ -23,15 +23,22 @@
 
 #include "qemu_plugin_abi.h"
 
-int qemu_plugin_version = 1;
+#ifndef MCU_BENCH_QEMU_PLUGIN_VERSION
+#define MCU_BENCH_QEMU_PLUGIN_VERSION 1
+#endif
 
-#define MCU_BENCH_TBL_MAGIC   0x4D435542u /* "MCUB" little-endian */
-#define MCU_BENCH_TBL_VERSION 1u
-#define MCU_BENCH_CPU_M4F     0u
-#define MCU_BENCH_CPU_M7      1u
+int qemu_plugin_version = MCU_BENCH_QEMU_PLUGIN_VERSION;
 
-#define M7_BTAC_ENTRIES       64u
-#define M7_MISPREDICT_PENALTY 4u
+#define MCU_BENCH_TBL_MAGIC      0x4D435542u /* "MCUB" little-endian */
+#define MCU_BENCH_TBL_VERSION_V1 1u
+#define MCU_BENCH_TBL_VERSION_V2 2u
+#define MCU_BENCH_CPU_M4F        0u
+#define MCU_BENCH_CPU_M7         1u
+
+#define M7_BTAC_ENTRIES           64u
+#define M7_MISPREDICT_PENALTY     4u
+#define M7_MISPREDICT_PENALTY_MIN 2u
+#define M7_MISPREDICT_PENALTY_MAX 5u
 
 typedef struct {
     uint32_t magic;
@@ -49,6 +56,8 @@ typedef struct tb_stats {
     uint64_t last_insn_pc;
     uint32_t insns;
     uint32_t cycles;
+    uint32_t cycles_min;
+    uint32_t cycles_max;
     uint32_t dual_issued;
     uint32_t fp_insns;
     uint32_t fp64_insns;
@@ -56,6 +65,7 @@ typedef struct tb_stats {
     uint32_t ldst;
     uint32_t branches;
     uint8_t ends_cond_br;
+    uint8_t ends_fold_br;
 } tb_stats_t;
 
 static uint64_t g_start_pc = 0;
@@ -63,7 +73,7 @@ static uint64_t g_stop_pc = 0;
 static bool g_whole_program = false;
 static uint32_t g_cpu_model = MCU_BENCH_CPU_M4F;
 static uint32_t g_base_addr = 0;
-static uint16_t *g_table = NULL;
+static uint32_t *g_table = NULL;
 static uint32_t g_table_len = 0;
 static FILE *g_out = NULL;
 static bool g_owns_out = false;
@@ -73,6 +83,8 @@ static int g_active = 0;
 static int g_region_idx = 0;
 static uint64_t g_insns = 0;
 static uint64_t g_cycles = 0;
+static uint64_t g_cycles_min = 0;
+static uint64_t g_cycles_max = 0;
 static uint64_t g_dual_issued = 0;
 static uint64_t g_fp_insns = 0;
 static uint64_t g_fp64_insns = 0;
@@ -83,6 +95,7 @@ static uint64_t g_br_taken = 0;
 static uint64_t g_br_mispredict = 0;
 
 static int g_prev_cond_br = 0;
+static int g_prev_fold_br = 0;
 static uint64_t g_prev_fallthrough = 0;
 static uint64_t g_prev_br_pc = 0;
 static uint8_t g_m7_btac[M7_BTAC_ENTRIES];
@@ -90,6 +103,8 @@ static uint8_t g_m7_btac[M7_BTAC_ENTRIES];
 static void reset_region_counters(void) {
     g_insns = 0;
     g_cycles = 0;
+    g_cycles_min = 0;
+    g_cycles_max = 0;
     g_dual_issued = 0;
     g_fp_insns = 0;
     g_fp64_insns = 0;
@@ -99,6 +114,7 @@ static void reset_region_counters(void) {
     g_br_taken = 0;
     g_br_mispredict = 0;
     g_prev_cond_br = 0;
+    g_prev_fold_br = 0;
     g_prev_fallthrough = 0;
     g_prev_br_pc = 0;
     /* Initialize 2-bit saturating BTAC counters to weakly not-taken (1). */
@@ -110,15 +126,32 @@ static void emit_region_report(void) {
     const char *model_name =
         (g_cpu_model == MCU_BENCH_CPU_M7) ? "cortex-m7" : "cortex-m4f";
     const double ipc = (g_cycles > 0) ? ((double)g_insns / (double)g_cycles) : 0.0;
+    uint64_t cmin = g_cycles_min;
+    uint64_t cmax = g_cycles_max;
+    if (g_cpu_model == MCU_BENCH_CPU_M7) {
+        /*
+         * Account at region granularity for 64-bit ITCM/L1 fetch-buffer
+         * alignment and DTCM bank contention blocking up to ~25% of
+         * predicted dual-issue pairs (avoids rounding 1 pair -> 100% per TB).
+         */
+        cmax += g_dual_issued / 4u;
+    }
+    if (cmin > g_cycles) {
+        cmin = g_cycles;
+    }
+    if (cmax < g_cycles) {
+        cmax = g_cycles;
+    }
 
     fprintf(fp,
             "[MCU_BENCH] model=%s region=%d insns=%" PRIu64 " cycles=%" PRIu64
+            " cmin=%" PRIu64 " cmax=%" PRIu64
             " ipc=%.3f dual=%" PRIu64 " fp=%" PRIu64 " fp64=%" PRIu64
             " divsqrt=%" PRIu64 " ldst=%" PRIu64 " br=%" PRIu64
             " brtaken=%" PRIu64 " brmisp=%" PRIu64 "\n",
-            model_name, g_region_idx, g_insns, g_cycles, ipc, g_dual_issued,
-            g_fp_insns, g_fp64_insns, g_fp_divsqrt, g_ldst, g_branches,
-            g_br_taken, g_br_mispredict);
+            model_name, g_region_idx, g_insns, g_cycles, cmin, cmax, ipc,
+            g_dual_issued, g_fp_insns, g_fp64_insns, g_fp_divsqrt, g_ldst,
+            g_branches, g_br_taken, g_br_mispredict);
     fflush(fp);
     g_region_idx++;
 }
@@ -158,7 +191,23 @@ static void on_tb_exec(unsigned int vcpu_idx, void *udata) {
             const int pred = (g_m7_btac[idx] >= 2u) ? 1 : 0;
             if (taken != pred) {
                 g_cycles += M7_MISPREDICT_PENALTY;
+                g_cycles_min += M7_MISPREDICT_PENALTY_MIN;
+                g_cycles_max += M7_MISPREDICT_PENALTY_MAX;
                 g_br_mispredict++;
+            } else if (taken && g_prev_fold_br) {
+                /*
+                 * Cortex-M7 BTAC-predicted taken branch folds in the fetch
+                 * stage (0 execute cycles instead of 1).
+                 */
+                if (g_cycles > 0u) {
+                    g_cycles -= 1u;
+                }
+                if (g_cycles_min > 0u) {
+                    g_cycles_min -= 1u;
+                }
+                if (g_cycles_max > 0u) {
+                    g_cycles_max -= 1u;
+                }
             }
             if (taken) {
                 if (g_m7_btac[idx] < 3u) {
@@ -170,15 +219,19 @@ static void on_tb_exec(unsigned int vcpu_idx, void *udata) {
                 }
             }
         } else {
-            /* Cortex-M4 has no branch predictor: taken conditional branch adds +1 cycle. */
+            /* Cortex-M4 has no branch predictor: taken conditional branch adds +1 cycle (P=1..2). */
             if (taken) {
                 g_cycles += 1u;
+                g_cycles_min += 1u;
+                g_cycles_max += 2u;
             }
         }
     }
 
     g_insns += st->insns;
     g_cycles += st->cycles;
+    g_cycles_min += st->cycles_min;
+    g_cycles_max += st->cycles_max;
     g_dual_issued += st->dual_issued;
     g_fp_insns += st->fp_insns;
     g_fp64_insns += st->fp64_insns;
@@ -187,11 +240,12 @@ static void on_tb_exec(unsigned int vcpu_idx, void *udata) {
     g_branches += st->branches;
 
     g_prev_cond_br = st->ends_cond_br;
+    g_prev_fold_br = st->ends_fold_br;
     g_prev_fallthrough = st->fallthrough;
     g_prev_br_pc = st->last_insn_pc;
 }
 
-static uint16_t lookup_entry(uint64_t pc) {
+static uint32_t lookup_entry(uint64_t pc) {
     if (g_table && pc >= (uint64_t)g_base_addr) {
         const uint64_t off = (pc - (uint64_t)g_base_addr) >> 1;
         if (off < (uint64_t)g_table_len) {
@@ -212,6 +266,9 @@ static void vcpu_tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb) {
     uint64_t last_pc = 0;
     uint64_t last_end = 0;
     uint8_t last_cond_br = 0;
+    uint8_t last_fold_br = 0;
+    uint32_t tb_neg_unc = 0;
+    uint32_t tb_pos_unc = 0;
 
     (void)id;
     n = qemu_plugin_tb_n_insns(tb);
@@ -253,7 +310,7 @@ static void vcpu_tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb) {
     for (i = 0; i < n; i++) {
         struct qemu_plugin_insn *insn = qemu_plugin_tb_get_insn(tb, i);
         const uint64_t pc = qemu_plugin_insn_vaddr(insn);
-        const uint16_t e = lookup_entry(pc);
+        const uint32_t e = lookup_entry(pc);
         uint32_t cyc = (uint32_t)(e & 0x3Fu);
         const uint32_t is_fp = (uint32_t)((e >> 6) & 1u);
         const uint32_t is_ds = (uint32_t)((e >> 7) & 1u);
@@ -263,6 +320,9 @@ static void vcpu_tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb) {
         const uint8_t is_cbr = (uint8_t)((e >> 11) & 1u);
         const uint32_t dual_prev = (uint32_t)((e >> 12) & 1u);
         const uint32_t is_fp64 = (uint32_t)((e >> 13) & 1u);
+        const uint8_t fold_br = (uint8_t)((e >> 14) & 1u);
+        const uint32_t neg_unc = (uint32_t)((e >> 16) & 0xFu);
+        const uint32_t pos_unc = (uint32_t)((e >> 20) & 0xFu);
 
         if (g_cpu_model == MCU_BENCH_CPU_M7) {
             /*
@@ -290,17 +350,32 @@ static void vcpu_tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb) {
         }
 
         st->cycles += cyc;
+        tb_neg_unc += (neg_unc <= cyc) ? neg_unc : cyc;
+        tb_pos_unc += pos_unc;
         st->fp_insns += is_fp;
         st->fp64_insns += is_fp64;
         st->fp_divsqrt += is_ds;
         st->ldst += is_any_ldst;
         st->branches += is_br;
         last_cond_br = is_cbr;
+        last_fold_br = fold_br;
         last_pc = pc;
         last_end = pc + qemu_plugin_insn_size(insn);
     }
 
+    if (g_cpu_model == MCU_BENCH_CPU_M7 && last_fold_br && st->cycles >= 7u) {
+        /*
+         * On larger loops ending in a folded branch, the final non-branch
+         * instruction can occasionally dual-issue across the loop back-edge
+         * with the first instruction of the next iteration (-1 cyc).
+         */
+        tb_neg_unc += 1u;
+    }
+
+    st->cycles_min = (tb_neg_unc < st->cycles) ? (st->cycles - tb_neg_unc) : 1u;
+    st->cycles_max = st->cycles + tb_pos_unc;
     st->ends_cond_br = last_cond_br;
+    st->ends_fold_br = last_fold_br;
     st->last_insn_pc = last_pc;
     st->fallthrough = last_end;
 
@@ -348,7 +423,8 @@ static int load_table(const char *path) {
         fclose(f);
         return -1;
     }
-    if (hdr.magic != MCU_BENCH_TBL_MAGIC || hdr.version != MCU_BENCH_TBL_VERSION) {
+    if (hdr.magic != MCU_BENCH_TBL_MAGIC ||
+        (hdr.version != MCU_BENCH_TBL_VERSION_V1 && hdr.version != MCU_BENCH_TBL_VERSION_V2)) {
         fprintf(stderr,
                 "[MCU_BENCH] ERROR: invalid table magic/version (0x%08" PRIx32 ", v%" PRIu32 ") in '%s'\n",
                 hdr.magic, hdr.version, path);
@@ -360,19 +436,36 @@ static int load_table(const char *path) {
         fclose(f);
         return -1;
     }
-    g_table = (uint16_t *)malloc((size_t)hdr.n_slots * sizeof(uint16_t));
+    g_table = (uint32_t *)malloc((size_t)hdr.n_slots * sizeof(uint32_t));
     if (!g_table) {
         fprintf(stderr, "[MCU_BENCH] ERROR: out of memory allocating %" PRIu32 " slots\n",
                 hdr.n_slots);
         fclose(f);
         return -1;
     }
-    if (fread(g_table, sizeof(uint16_t), hdr.n_slots, f) != hdr.n_slots) {
-        fprintf(stderr, "[MCU_BENCH] ERROR: truncated table body in '%s'\n", path);
-        free(g_table);
-        g_table = NULL;
-        fclose(f);
-        return -1;
+    if (hdr.version == MCU_BENCH_TBL_VERSION_V2) {
+        if (fread(g_table, sizeof(uint32_t), hdr.n_slots, f) != hdr.n_slots) {
+            fprintf(stderr, "[MCU_BENCH] ERROR: truncated v2 table body in '%s'\n", path);
+            free(g_table);
+            g_table = NULL;
+            fclose(f);
+            return -1;
+        }
+    } else {
+        uint16_t *tmp16 = (uint16_t *)malloc((size_t)hdr.n_slots * sizeof(uint16_t));
+        uint32_t j;
+        if (!tmp16 || fread(tmp16, sizeof(uint16_t), hdr.n_slots, f) != hdr.n_slots) {
+            fprintf(stderr, "[MCU_BENCH] ERROR: truncated v1 table body in '%s'\n", path);
+            free(tmp16);
+            free(g_table);
+            g_table = NULL;
+            fclose(f);
+            return -1;
+        }
+        for (j = 0u; j < hdr.n_slots; j++) {
+            g_table[j] = (uint32_t)tmp16[j];
+        }
+        free(tmp16);
     }
     fclose(f);
     g_cpu_model = hdr.cpu_model;
