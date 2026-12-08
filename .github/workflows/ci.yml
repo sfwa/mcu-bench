@@ -14,7 +14,7 @@ jobs:
     name: Plugin build, unit tests & Cortex-M4F / Cortex-M7 QEMU integration
     runs-on: ubuntu-24.04
     container:
-      image: ghcr.io/sfwa/qa-toolchain:v0.2.0
+      image: ghcr.io/sfwa/qa-toolchain@sha256:af019c349dec427c7ab84a92e7df05ba35a7b116134d3b3ef1619f1e01f6ba9d
     steps:
       - uses: actions/checkout@v4
 

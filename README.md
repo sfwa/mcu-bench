@@ -35,8 +35,8 @@ Cortex-M7 dual-issue behavior.
 
 ## Quick Start
 
-Inside `ghcr.io/sfwa/qa-toolchain:v0.2.0` (or any host with
-`arm-none-eabi-gcc`, `qemu-system-arm`, a host C compiler, and Python 3.10+):
+Inside `ghcr.io/sfwa/qa-toolchain` (or any host with `arm-none-eabi-gcc`,
+`qemu-system-arm`, a host C compiler, and Python 3.10+):
 
 ```sh
 pip install --no-build-isolation --no-deps -e .
@@ -52,8 +52,8 @@ mcu-bench run --profile cortex-m7-dp --mhz 480 --md bench.md --json bench.json p
 Running inside Docker from a host without local cross-compilers:
 
 ```sh
-docker run --rm -v "$PWD":/bench -w /bench ghcr.io/sfwa/qa-toolchain:v0.2.0 \
-  sh -c 'PYTHONPATH=/bench/python python3 -m mcu_bench.cli bench --profile cortex-m7-dp examples/dot_product.c'
+docker run --rm --entrypoint sh -v "$PWD":/bench -w /bench ghcr.io/sfwa/qa-toolchain:latest \
+  -c 'PYTHONPATH=/bench/python python3 -m mcu_bench.cli bench --profile cortex-m7-dp examples/dot_product.c'
 ```
 
 ## Instrumenting a Benchmark
