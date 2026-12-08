@@ -99,16 +99,18 @@ BUILD_DIR="${WORK_DIR}/build-${PLATFORM}"
 rm -rf "${BUILD_DIR}"
 mkdir -p "${BUILD_DIR}"
 
-echo "==> Configuring minimal headless arm-softmmu for ${PLATFORM}"
+PYTHON_BIN="${PYTHON_BIN:-$(command -v python3)}"
+echo "==> Configuring minimal headless arm-softmmu for ${PLATFORM} (python=${PYTHON_BIN})"
 (
     cd "${BUILD_DIR}"
     "${SRC_DIR}/configure" \
+        --python="${PYTHON_BIN}" \
         --target-list=arm-softmmu \
         --without-default-features \
         --enable-tcg \
         --enable-plugins \
         --enable-pixman \
-        --enable-fdt=internal \
+        --enable-fdt=system \
         --disable-docs \
         --disable-tools \
         --disable-guest-agent \
@@ -294,7 +296,7 @@ Bundled third-party software:
     Source: ${QEMU_URL}
     SHA-256: ${ACTUAL_SHA}
     Configure: --target-list=arm-softmmu --without-default-features --enable-tcg
-               --enable-plugins --enable-pixman --enable-fdt=internal
+               --enable-plugins --enable-pixman --enable-fdt=system
                --disable-docs --disable-tools --disable-guest-agent
                --disable-werror --audio-drv-list=
   - Runtime shared libraries in lib/ (GLib LGPL-2.1-or-later, Pixman MIT,
