@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  verify:
+    name: Plugin build, unit tests & Cortex-M4F / Cortex-M7 QEMU integration
+    runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/sfwa/qa-toolchain:v0.2.0
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build QEMU TCG cycle-counting plugin
+        run: make -C plugin
+
+      - name: Run unit and QEMU integration test suite
+        run: python3 -m unittest discover -s tests -v
+
+      - name: CLI smoke test on Cortex-M4F and Cortex-M7-DP
+        env:
+          PYTHONPATH: python
+        run: |
+          python3 -m mcu_bench.cli profiles
+          python3 -m mcu_bench.cli bench --profile cortex-m4f --plugin plugin/libmcu_bench_cycles.so examples/dot_product.c
+          python3 -m mcu_bench.cli bench --profile cortex-m7-dp --plugin plugin/libmcu_bench_cycles.so examples/dot_product.c
+          python3 -m mcu_bench.cli bench --profile cortex-m7-sp --plugin plugin/libmcu_bench_cycles.so examples/dot_product.c
+
+      - name: CMake toolchain integration test (Cortex-M7-DP)
+        run: |
+          cmake -S examples -B build-m7 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/toolchains/cortex-m7-dp.cmake" \
+            -DMCU_BENCH_PROFILE=cortex-m7-dp
+          cmake --build build-m7 --target run_dot_product_bench
