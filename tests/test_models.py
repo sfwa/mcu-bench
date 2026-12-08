@@ -65,7 +65,10 @@ class TestCortexM4FModel(unittest.TestCase):
         self.assertEqual(unpack_entry(classify_m4f("vldr", "d7, [r0, #8]"))["cycles"], 3)
 
     def test_branches_and_idiv(self) -> None:
-        self.assertEqual(unpack_entry(classify_m4f("sdiv", "r0, r1, r2"))["cycles"], 7)
+        u_div = unpack_entry(classify_m4f("sdiv", "r0, r1, r2"))
+        self.assertEqual(u_div["cycles"], 7)
+        self.assertEqual(u_div["is_idiv"], 1)
+        self.assertEqual((u_div["neg_unc"], u_div["pos_unc"]), (5, 5))
         self.assertEqual(unpack_entry(classify_m4f("bl", "1040 <foo>"))["cycles"], 2)
         u_cbr = unpack_entry(classify_m4f("bne.n", "1020 <loop>"))
         self.assertEqual(u_cbr["cycles"], 1)
@@ -206,6 +209,71 @@ class TestCortexM7Model(unittest.TestCase):
         self.assertEqual(unpack_entry(entries[0])["is_fp64"], 0)
         dp_entry = classify_m7_block(_mk_block([("vadd.f64", "d0, d1, d2")]))[0]
         self.assertEqual(unpack_entry(dp_entry)["is_fp64"], 1)
+
+    def test_m7_silicon_verified_pipeline_rules(self) -> None:
+        # Compound shift+ALU has 2-cycle latency; standalone shifts and modified-imm ALU have 1-cycle
+        c_sh2, _ = _sim_m7_cycles([("eor.w", "r0, r0, r0, lsl #13"), ("eor.w", "r0, r0, r0, lsr #17")])
+        self.assertEqual(c_sh2, 3)  # issue 0 (ready 2) -> issue 2 (1 + 2 = 3; 2 cyc per added op)
+        c_imm, _ = _sim_m7_cycles([("eor.w", "r0, r0, #0x5a5a5a5a"), ("eor.w", "r0, r0, #0x5a5a5a5a")])
+        self.assertEqual(c_imm, 2)
+        c_lsl, _ = _sim_m7_cycles([("lsls", "r0, r0, #1"), ("lsls", "r0, r0, #1")])
+        self.assertEqual(c_lsl, 2)
+
+        # Sub-word load (ldrb) has 2-cycle latency; word load forwards in 1 cycle to ALU, 2 cycles to MUL
+        c_ldrb, _ = _sim_m7_cycles([("ldrb.w", "r3, [r2, #1]!"), ("eors", "r3, r0")])
+        self.assertEqual(c_ldrb, 3)
+        c_ldr_alu, _ = _sim_m7_cycles([("ldr.w", "r3, [r2, #4]!"), ("add", "r0, r3")])
+        self.assertEqual(c_ldr_alu, 2)
+        c_ldr_mul, _ = _sim_m7_cycles([("ldr.w", "r4, [r2, #4]!"), ("mla", "r0, r4, r1, r0")])
+        self.assertEqual(c_ldr_mul, 3)
+
+        # Late store-data forwarding: vadd.f32 -> vstr incurs zero extra RAW stall
+        c_vstr, _ = _sim_m7_cycles([("vadd.f32", "s0, s1, s2"), ("vstr", "s0, [r0]")])
+        self.assertEqual(c_vstr, 2)
+
+        # FP-to-core flag sync: vcmpe.f32 -> vmrs -> it mi -> addmi = 7 cycles (STM32H735 probe: 7.12)
+        c_vmrs, _ = _sim_m7_cycles([
+            ("vcmpe.f32", "s0, s1"),
+            ("vmrs", "APSR_nzcv, fpscr"),
+            ("it", "mi"),
+            ("addmi", "r0, r0, #1"),
+        ])
+        self.assertEqual(c_vmrs, 7)
+
+        # tbb indirect jump table = 6 cycles with [4..8] uncertainty
+        u_tbb = unpack_entry(classify_m7_block(_mk_block([("tbb", "[pc, r0]")]))[0])
+        self.assertEqual((u_tbb["cycles"], u_tbb["neg_unc"], u_tbb["pos_unc"]), (6, 2, 2))
+
+        # Slot-2 branch folding: eligible after unpaired ALU/SP-FP, NOT after filled pair or DP FP
+        e_fold = classify_m7_block(_mk_block([("vadd.f32", "s0, s0, s1"), ("bne.n", "1000 <loop>")]))
+        self.assertEqual(unpack_entry(e_fold[1])["fold_taken_br"], 1)
+        e_paired = classify_m7_block(_mk_block([
+            ("eor", "r0, r1, r2"), ("eor", "r3, r4, r5"), ("bne.n", "1000 <loop>")
+        ]))
+        self.assertEqual(unpack_entry(e_paired[2])["fold_taken_br"], 0)
+        e_dp = classify_m7_block(_mk_block([("vadd.f64", "d0, d0, d1"), ("bne.n", "1000 <loop>")]))
+        self.assertEqual(unpack_entry(e_dp[1])["fold_taken_br"], 0)
+
+        # Never dual-issue an instruction before its operand is ready (prev_issue_cycle check)
+        e_raw = classify_m7_block(_mk_block([
+            ("adds", "r3, #1"),
+            ("add.w", "r0, r0, r0, lsl #5"),
+            ("cmp.w", "r3, #256"),
+            ("eor.w", "r0, r0, r3"),
+        ]))
+        self.assertEqual(unpack_entry(e_raw[3])["dual_issue_prev"], 0)
+
+        # Back-to-back independent 32-bit loads record D0TCM/D1TCM bank-parallel neg_unc=1
+        e_loads = classify_m7_block(_mk_block([
+            ("ldr.w", "r1, [r2], #4"),
+            ("ldr.w", "r4, [lr, #-4]!"),
+        ]))
+        self.assertEqual(unpack_entry(e_loads[1])["dual_issue_prev"], 0)
+        self.assertEqual(unpack_entry(e_loads[1])["neg_unc"], 1)
+
+        # Scaled-index load records early-AGU pos_unc=1
+        e_scaled = classify_m7_block(_mk_block([("ldr.w", "r3, [r4, r3, lsl #2]")]))
+        self.assertEqual(unpack_entry(e_scaled[0])["pos_unc"], 1)
 
 
 if __name__ == "__main__":

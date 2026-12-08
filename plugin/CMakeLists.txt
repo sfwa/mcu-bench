@@ -8,3 +8,6 @@ set_target_properties(mcu_bench_cycles PROPERTIES
     PREFIX "lib"
 )
 target_compile_options(mcu_bench_cycles PRIVATE -O2 -Wall -Wextra -Werror)
+if(APPLE)
+    target_link_options(mcu_bench_cycles PRIVATE -undefined dynamic_lookup)
+endif()
