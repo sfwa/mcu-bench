@@ -100,6 +100,14 @@ rm -rf "${BUILD_DIR}"
 mkdir -p "${BUILD_DIR}"
 
 PYTHON_BIN="${PYTHON_BIN:-$(command -v python3)}"
+EXTRA_CFG_FLAGS=()
+if [[ "${OS_NAME}" == "darwin" ]] && command -v brew >/dev/null 2>&1; then
+    BREW_PREFIX="$(brew --prefix)"
+    EXTRA_CFG_FLAGS+=(
+        "--extra-cflags=-I${BREW_PREFIX}/include"
+        "--extra-ldflags=-L${BREW_PREFIX}/lib"
+    )
+fi
 echo "==> Configuring minimal headless arm-softmmu for ${PLATFORM} (python=${PYTHON_BIN})"
 (
     cd "${BUILD_DIR}"
@@ -115,7 +123,8 @@ echo "==> Configuring minimal headless arm-softmmu for ${PLATFORM} (python=${PYT
         --disable-tools \
         --disable-guest-agent \
         --disable-werror \
-        --audio-drv-list=
+        --audio-drv-list= \
+        "${EXTRA_CFG_FLAGS[@]}"
 )
 
 echo "==> Building qemu-system-arm (-j${JOBS})"
