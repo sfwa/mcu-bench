@@ -35,7 +35,7 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            build-essential ca-certificates curl libglib2.0-dev libpixman-1-dev \
+            build-essential ca-certificates curl libfdt-dev libglib2.0-dev libpixman-1-dev \
             ninja-build patchelf pkg-config python3 python3-tomli python3-venv \
             xz-utils zlib1g-dev
 
@@ -80,8 +80,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Install macOS build prerequisites
-        run: brew install glib ninja pixman pkg-config
+        run: |
+          brew install dtc glib ninja pixman pkg-config
+          python -m pip install --upgrade pip distlib meson
 
       - name: Determine release tag
         id: tag
