@@ -34,7 +34,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -z "${RELEASE_TAG}" ]]; then
-    RELEASE_TAG="v$(python3 -c "import re; print(re.search(r'\"([^\"]+)\"', open('${REPO_ROOT}/python/mcu_bench/_version.py').read()).group(1))")"
+    RELEASE_TAG="v$(python3 -c "import re; print(re.search(r'__version__\s*=\s*\"([^\"]+)\"', open('${REPO_ROOT}/python/mcu_bench/_version.py').read()).group(1))")"
 fi
 
 UNAME_S="$(uname -s)"
@@ -112,7 +112,6 @@ echo "==> Configuring minimal headless arm-softmmu for ${PLATFORM}"
         --disable-docs \
         --disable-tools \
         --disable-guest-agent \
-        --disable-blobs \
         --disable-werror \
         --audio-drv-list=
 )
@@ -297,7 +296,7 @@ Bundled third-party software:
     Configure: --target-list=arm-softmmu --without-default-features --enable-tcg
                --enable-plugins --enable-pixman --enable-fdt=internal
                --disable-docs --disable-tools --disable-guest-agent
-               --disable-blobs --disable-werror --audio-drv-list=
+               --disable-werror --audio-drv-list=
   - Runtime shared libraries in lib/ (GLib LGPL-2.1-or-later, Pixman MIT,
     and transitive host runtime dependencies from the build environment).
   - Prebuilt libmcu_bench_cycles.so compiled from sfwa/mcu-bench

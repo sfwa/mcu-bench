@@ -41,13 +41,14 @@ jobs:
 
       - name: Determine release tag
         id: tag
+        shell: bash
         run: |
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             echo "value=${GITHUB_REF_NAME}" >> "${GITHUB_OUTPUT}"
           elif [[ -n "${{ inputs.tag }}" ]]; then
             echo "value=${{ inputs.tag }}" >> "${GITHUB_OUTPUT}"
           else
-            VER="$(python3 -c 'import re; print(re.search(r"\"([^\"]+)\"", open("python/mcu_bench/_version.py").read()).group(1))')"
+            VER="$(python3 -c 'import re; print(re.search(r"__version__\s*=\s*\"([^\"]+)\"", open("python/mcu_bench/_version.py").read()).group(1))')"
             echo "value=v${VER}" >> "${GITHUB_OUTPUT}"
           fi
 
@@ -72,7 +73,7 @@ jobs:
       matrix:
         include:
           - platform: darwin-arm64
-            os: macos-14
+            os: macos-15
           - platform: darwin-x86_64
             os: macos-15-intel
     runs-on: ${{ matrix.os }}
@@ -84,13 +85,14 @@ jobs:
 
       - name: Determine release tag
         id: tag
+        shell: bash
         run: |
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             echo "value=${GITHUB_REF_NAME}" >> "${GITHUB_OUTPUT}"
           elif [[ -n "${{ inputs.tag }}" ]]; then
             echo "value=${{ inputs.tag }}" >> "${GITHUB_OUTPUT}"
           else
-            VER="$(python3 -c 'import re; print(re.search(r"\"([^\"]+)\"", open("python/mcu_bench/_version.py").read()).group(1))')"
+            VER="$(python3 -c 'import re; print(re.search(r"__version__\s*=\s*\"([^\"]+)\"", open("python/mcu_bench/_version.py").read()).group(1))')"
             echo "value=v${VER}" >> "${GITHUB_OUTPUT}"
           fi
 
